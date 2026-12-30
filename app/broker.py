@@ -23,9 +23,10 @@ ECB_RATE_URL = "https://data-api.ecb.europa.eu/service/data/EXR/D.USD.EUR.SP00.A
 
 
 class BrokerError(Exception):
-    def __init__(self, message: str, status_code: int = 502):
+    def __init__(self, message: str, status_code: int = 502, *, outcome_unknown: bool = False):
         super().__init__(message)
         self.status_code = status_code
+        self.outcome_unknown = outcome_unknown
 
 
 def money(value: Decimal | str | float) -> Decimal:
@@ -33,7 +34,7 @@ def money(value: Decimal | str | float) -> Decimal:
 
 
 def decimal_text(value: Decimal | str | float) -> str:
-    return format(money(value), ".2f")
+    return format(money(value) + 0, ".2f")  # "+ 0" turns -0.00 into 0.00
 
 
 @lru_cache(maxsize=2)
@@ -95,7 +96,7 @@ class AlpacaPaperBroker:
         try:
             response = self.client.request(method, base + path, **kwargs)
         except httpx.RequestError as exc:
-            raise BrokerError("Alpaca could not be reached. The order status is unknown; refresh broker orders before retrying.", 503) from exc
+            raise BrokerError("Alpaca could not be reached. The order status is unknown; refresh broker orders before retrying.", 503, outcome_unknown=True) from exc
         if response.status_code == 404:
             raise BrokerError("The requested Alpaca resource was not found.", 404)
         if response.is_error:
@@ -103,10 +104,13 @@ class AlpacaPaperBroker:
                 detail = response.json().get("message", "Alpaca rejected the request.")
             except (ValueError, AttributeError):
                 detail = "Alpaca rejected the request."
-            raise BrokerError(f"Alpaca: {str(detail)[:240]}", 502)
+            raise BrokerError(f"Alpaca: {str(detail)[:240]}", 502, outcome_unknown=response.status_code >= 500)
         if response.status_code == 204 or not response.content:
             return None
-        return response.json()
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise BrokerError("Alpaca returned an unreadable response; reconcile order status before retrying.", 502, outcome_unknown=True) from exc
 
     def account(self) -> dict:
         return self.request("GET", "/account")
@@ -132,6 +136,12 @@ class AlpacaPaperBroker:
 
     def open_orders(self, symbol: str) -> list[dict]:
         return self.request("GET", "/orders", params={"status": "open", "symbols": symbol, "limit": 500})
+
+    def all_positions(self) -> list[dict]:
+        return self.request("GET", "/positions")
+
+    def all_open_orders(self) -> list[dict]:
+        return self.request("GET", "/orders", params={"status": "open", "limit": 500})
 
     def latest_trade(self, symbol: str) -> dict:
         result = self.request("GET", f"/stocks/{symbol}/trades/latest", data_api=True, params={"feed": "iex"})

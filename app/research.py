@@ -86,7 +86,11 @@ def store(path: Path, signals: list[Signal]) -> int:
     """Insert new evidence. A repeated dedupe key is ignored, never double counted."""
     if not signals:
         return 0
-    observed = utc_now().isoformat()
+    observed_at = utc_now()
+    observed = observed_at.isoformat()
+    # A malformed upstream date must not become a fresh, full-strength signal.
+    # Keep actual availability separate from the underlying event timestamp.
+    signals = [signal for signal in signals if signal.event_at.astimezone(timezone.utc) <= observed_at]
     with _connect(path) as db:
         before = db.total_changes
         db.executemany(
@@ -203,18 +207,28 @@ def _weighted(row: sqlite3.Row, now: datetime) -> float:
         event_at = datetime.fromisoformat(row["event_at"])
     except ValueError:
         return 0.0
-    age_days = max((now - event_at).total_seconds() / 86400, 0.0)
+    if event_at.tzinfo is None or event_at > now:
+        return 0.0
+    age_days = (now - event_at).total_seconds() / 86400
     decay = 0.5 ** (age_days / config["half_life_days"])
     return config["weight"] * row["direction"] * row["magnitude"] * decay
 
 
 def score_symbols(path: Path, *, symbols: list[str] | None = None, limit: int = 50,
-                  horizon_days: int = HORIZON_DAYS) -> list[dict]:
-    """Rank symbols by decayed, per-source-capped evidence."""
+                  horizon_days: int = HORIZON_DAYS, as_of: datetime | None = None) -> list[dict]:
+    """Rank evidence that was actually available by ``as_of`` (UTC by default).
+
+    Filing transaction dates can predate publication by weeks. Observed time
+    therefore gates historical evaluations, even when the event itself is old.
+    This is conservative first-observed availability, not a full market backtest.
+    """
     init_db(path)
-    now = utc_now()
-    query = "SELECT * FROM signals WHERE event_at >= ?"
-    params: list = [(now - timedelta(days=horizon_days)).isoformat()]
+    now = as_of or utc_now()
+    if now.tzinfo is None:
+        raise ValueError("as_of must include a timezone")
+    now = now.astimezone(timezone.utc)
+    query = "SELECT * FROM signals WHERE event_at >= ? AND event_at <= ? AND observed_at <= ?"
+    params: list = [(now - timedelta(days=horizon_days)).isoformat(), now.isoformat(), now.isoformat()]
     if symbols:
         query += f" AND symbol IN ({','.join('?' * len(symbols))})"
         params.extend(symbol.upper() for symbol in symbols)
@@ -246,7 +260,7 @@ def score_symbols(path: Path, *, symbols: list[str] | None = None, limit: int = 
             "score": round(100 / (1 + math.exp(-1.4 * total)), 1),
             "net_evidence": round(total, 4),
             "sources": per_source,
-            "conviction": sum(1 for value in per_source.values() if abs(value) >= 0.05),
+            "conviction": sum(1 for value in per_source.values() if value >= 0.05),
             "supporting_count": len(supporting),
             "cautionary_count": len(evidence) - len(supporting),
             "caution_kinds": sorted(cautions),
@@ -254,11 +268,58 @@ def score_symbols(path: Path, *, symbols: list[str] | None = None, limit: int = 
             "evidence": [{
                 "source": row["source"], "kind": row["kind"], "direction": row["direction"],
                 "contribution": round(value, 4), "headline": row["headline"], "url": row["url"],
-                "event_at": row["event_at"], "detail": json.loads(row["detail_json"]),
+                "event_at": row["event_at"], "observed_at": row["observed_at"],
+                "detail": json.loads(row["detail_json"]),
             } for value, row in evidence[:8]],
         })
     results.sort(key=lambda item: item["score"], reverse=True)
     return results[:limit]
+
+
+def entry_source_blockers(path: Path, row: dict, *, now: datetime | None = None) -> list[str]:
+    """Require every meaningful supporting source to have refreshed successfully.
+
+    Cached evidence stays visible when a source fails, but it must not authorize
+    a new purchase. An outage is not a sell signal or permission to cancel stops.
+    """
+    init_db(path)
+    now = now or utc_now()
+    if now.tzinfo is None:
+        raise ValueError("now must include a timezone")
+    now = now.astimezone(timezone.utc)
+    with _connect(path) as db:
+        runs = {item["source"]: dict(item) for item in db.execute("SELECT * FROM source_runs")}
+    blockers = []
+    for source, contribution in sorted(row.get("sources", {}).items()):
+        if contribution < 0.05:
+            continue
+        config = SOURCES.get(source)
+        if config is None:
+            blockers.append(f"{source}: supporting source is not configured")
+            continue
+        label = config["label"]
+        run = runs.get(source)
+        if not run:
+            blockers.append(f"{label}: no successful source refresh is recorded")
+            continue
+        if run["status"] != "ok":
+            blockers.append(f"{label}: latest refresh status is {run['status']}; new buys wait for a successful refresh")
+            continue
+        try:
+            finished = datetime.fromisoformat(run["finished_at"] or "")
+            if finished.tzinfo is None:
+                raise ValueError("missing timezone")
+        except (ValueError, TypeError):
+            blockers.append(f"{label}: successful refresh has no valid completion time")
+            continue
+        age_seconds = (now - finished).total_seconds()
+        maximum_age = max(config["interval"] * 2, 3600)
+        if age_seconds < 0:
+            blockers.append(f"{label}: refresh completion time is in the future")
+        elif age_seconds > maximum_age:
+            blockers.append(f"{label}: last successful refresh is {int(age_seconds // 60)} minutes old "
+                            f"(maximum {maximum_age // 60} minutes)")
+    return blockers
 
 
 def evidence_for(path: Path, symbol: str, *, limit: int = 40) -> list[dict]:
@@ -270,6 +331,7 @@ def evidence_for(path: Path, symbol: str, *, limit: int = 40) -> list[dict]:
     return [{"source": row["source"], "kind": row["kind"], "direction": row["direction"],
              "magnitude": row["magnitude"], "contribution": round(_weighted(row, now), 4),
              "headline": row["headline"], "url": row["url"], "event_at": row["event_at"],
+             "observed_at": row["observed_at"],
              "detail": json.loads(row["detail_json"])} for row in rows]
 
 

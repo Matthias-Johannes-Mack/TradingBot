@@ -4,7 +4,11 @@
 
 Guardrail ranks free public research (insider trades, US House trade disclosures, federal contracts, Google Trends and retail chatter) into a watchlist. An optional autopilot turns that watchlist into Alpaca **paper** positions within hard limits. Every position gets a protective stop, and every decision is logged with its evidence. It also builds trailing-stop and dip-buy plans in euros, which a free local LLM can explain. Manual broker orders are submitted only after a separate preview and confirmation.
 
-![Guardrail dashboard: the research watchlist with the autopilot switch, US trading hours in local time, source status, and symbols scored from insider, House, contract and retail evidence](docs/watchlist.png)
+A second, fully simulated bot trades crypto rebounds on live public prices, including an account that starts with EUR 20. **None of this has a proven edge:** the crypto rules lost money after costs in the latest [backtest](#crypto-rebound-simulation).
+
+![Overview tab: earned today, the EUR 20 challenge, the latest decisions, and the state of the stock autopilot and crypto bot](docs/overview.png)
+
+*Paper money only. The stock account figure in this screenshot is an example value, not a trading result.*
 
 ## Run in Docker
 
@@ -26,9 +30,17 @@ docker compose up --build -d
 
 Open `http://127.0.0.1:8000`. Check the container with `docker compose ps` and stop it with `docker compose down`. The app is bound to your computer only.
 
+## Dashboard and today's earnings
+
+The page has four tabs: **Overview**, **Stocks**, **Crypto** and **Manual tools**. Overview leads with **Earned today**: the change of the whole Alpaca paper account since the previous US close, plus the change of crypto account C since midnight in Berlin. It is before tax and includes open positions. A part that is unavailable is shown as missing, never as zero. All of it is paper money.
+
+**Stock profiles.** The autopilot settings offer **Balanced** and **Aggressive** (more and larger positions, lower entry scores, wider loss limits). A profile only fills in the form; the preview and authorization are still required. Existing settings are never changed.
+
 ## Research autopilot and watchlist
 
-The **Watchlist** panel at the top of the page is the autopilot's view. A background worker collects free public data, scores every symbol it hears about, and shows what the autopilot intends to do with each one and why.
+![Stocks tab: the research watchlist with source status and symbols scored from public evidence](docs/watchlist.png)
+
+The **Watchlist** in the Stocks tab is the autopilot's view. A background worker collects free public data, scores every symbol it hears about, and shows what the autopilot intends to do with each one and why.
 
 | Source | What it adds | Refresh | Weight | Half-life |
 | --- | --- | --- | --- | --- |
@@ -42,25 +54,63 @@ These are the free primary sources behind QuiverQuant's congress, insider, contr
 
 **Scoring.** Each signal is weighted by its source, by its own size (dollar value, mention growth), and by age (half-life). Each source's total is capped, so thirty Reddit posts cannot outweigh one CEO buying $1M of stock. The sum becomes a 0–100 score: 50 means no evidence either way. Weights are research-based priors, not a fitted or backtested model; insider open-market buying is the best documented of these effects, and retail attention the weakest.
 
-**Trading hours.** Below the autopilot switch, a strip shows whether the US market is open, the next session in your own time zone (normally 15:30–22:00 in Germany), and a countdown to the next open or close. A 24-hour bar highlights the session. The times come from Alpaca's market calendar, so exchange holidays and early closes are included. Without Alpaca keys, the strip falls back to standard weekday hours. The autopilot only buys and sells inside these hours.
+**Trading hours.** On the Overview tab, a strip shows whether the US market is open, the next session in your own time zone (normally 15:30–22:00 in Germany), and a countdown to the next open or close. A 24-hour bar highlights the session. The times come from Alpaca's market calendar, so exchange holidays and early closes are included. Without Alpaca keys, the strip falls back to standard weekday hours. The autopilot only buys and sells inside these hours.
 
 **Watchlist rows.** A symbol joins the list automatically at score 58 with two independent sources, or 63 from one. It leaves once its score falls below 53. You can add symbols yourself, mute a symbol so it is never auto-bought, and open **All evidence** to see every filing or feed row behind a score, with links. The **Radar** filter shows the strongest symbols that have not qualified yet. Each row carries one intent:
 
-- **Buy next** – clears every gate; the next market-hours check buys it if the price and liquidity checks pass.
-- **Buy candidate** – qualifies, but something blocks it (autopilot off, no free slot, daily limit, cooldown).
-- **Holding** / **Sell next** – an autopilot position; Sell next means its evidence turned bearish.
-- **Watching** / **Avoid** – not enough evidence, a caution flag, or net-bearish evidence.
+- **Buy candidate** – clears every research gate; the next market-hours check buys it if the cash, risk, price and liquidity checks pass.
+- **Entry blocked** – qualifies, but something blocks it (autopilot off, stale source, loss halt, no free slot, daily limit, cooldown).
+- **Holding** / **Exit review** – an autopilot position; Exit review means its evidence turned bearish.
+- **Watching** / **Avoid** / **Muted** – not enough evidence or a caution flag, net-bearish evidence, or excluded by you.
 
-**Autopilot.** Off by default. Open **Autopilot settings and switch**, preview, tick the authorization, and switch it on. While on, it checks every 5 minutes during US market hours, even with the browser closed:
+**Autopilot.** Off by default. Open **Autopilot settings and switch** in the Stocks tab, choose a profile or your own limits, preview, tick the authorization, and switch it on. While on, it checks every 5 minutes during US market hours, even with the browser closed. The numbers below are the Balanced profile:
 
-1. It buys at most one symbol per check that has a score of 68 or more from at least two sources (or 80 or more from one) and no caution flag. The symbol must also be an active Alpaca stock with a fresh IEX trade, cost $3 or more, and average at least $500k of IEX volume a day.
-2. It sizes each buy from a EUR budget (default €500) at the ECB rate, in whole shares with a market order. It holds at most 5 positions and makes at most 2 new buys a day, and it skips any symbol you already hold or manage manually.
+1. It buys at most one symbol per check that has a score of 68 or more from at least two sources (or 80 or more from one) and no caution flag. The symbol must also be an active Alpaca stock with a fresh IEX trade, cost $3 or more, and average at least $500k of IEX volume a day. Every source behind the score must have refreshed successfully and recently.
+2. It sizes each buy in whole shares from the smallest of these: the EUR 500 budget, EUR 25 of estimated stop risk, unreserved cash, and the room left under EUR 2,500 of total exposure. Manual holdings and open buys count towards that exposure. It sends an immediate-or-cancel limit order at most 0.10% above the last price, which may not fill. It holds at most 5 positions and makes at most 2 new buys a day, and it skips any symbol you already hold or manage manually.
 3. It hands every position to an automatic stop plan with re-entry switched off. The plan sets a hard floor 8% below the fill and trails 6% below the high after +8%.
-4. It sells early when a position's score drops below 38 (net bearish evidence, such as insiders or House members selling). It cancels the stop first, then sends a market sell. After any exit, the symbol is on a 10-day cooldown.
+4. When a position's score drops below 38 (net bearish evidence, such as insiders or House members selling), it reviews an early exit. It sells only if the estimate is still a profit after fees and 26.375% tax, using an immediate-or-cancel limit order; otherwise the protective stop stays in charge. After any exit, the symbol is on a 10-day cooldown.
+5. It stops opening positions after a EUR 100 loss in one day or a 5% drop from the highest account value. A daily halt ends on the next US trading date; a drawdown halt needs a new preview and authorization. Protective stops keep working.
+
+| Profile | Buy score (or from one source) | Per position | Max positions | Buys a day | Max exposure | Daily loss halt | Drawdown halt |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Balanced | 68 (80) | EUR 500 | 5 | 2 | EUR 2,500 | EUR 100 | 5% |
+| Aggressive | 63 (74) | EUR 1,000 | 8 | 5 | EUR 8,000 | EUR 300 | 10% |
+
+A new installation starts with the Aggressive limits filled in and the autopilot off.
 
 Every buy, sell, skip and switch change goes to the **Autopilot log** with the evidence it acted on. Orders use durable client IDs, so a crash or restart cannot double-buy. Pausing the autopilot stops new buys and evidence exits; existing positions keep their stop plans until you pause those in **Automatic paper plan**.
 
-**What to expect.** These signals are public, free and delayed. House reports can be up to 45 days old, and insider filings arrive within 2 business days. Many other traders see the same data. Nothing here guarantees a profit, and market orders, gaps through stops, FX, fees and German tax all reduce results. Run it on the paper account long enough to judge the log before trusting it with anything else. This app only supports Alpaca's paper endpoint.
+**What to expect.** These signals are public, free and delayed. House reports can be up to 45 days old, and insider filings arrive within 2 business days. Many other traders see the same data. Nothing here guarantees a profit, and unfilled orders, gaps through stops, FX, fees and German tax all reduce results. Run it on the paper account long enough to judge the log before trusting it with anything else. This app only supports Alpaca's paper endpoint.
+
+## Crypto rebound simulation
+
+This is a local simulation on free public Coinbase prices. It has no broker connection and cannot place real orders. It starts switched off. Press **Start** in the Crypto tab. Set `GUARDRAIL_CRYPTO=off` to disable its worker.
+
+![Crypto tab: bot state, the EUR 20 challenge and the three EUR 1,000 accounts](docs/crypto.png)
+
+Every four hours each account compares the last four-hour close with the 20 before it. It buys sharp drops and sells four hours after the fill. Each side costs a 0.10% fee and 0.05% slippage in the simulation; your real exchange fee may be higher.
+
+| Account | Start | Coins | Buys at | Size | Limits |
+| --- | --- | --- | --- | --- | --- |
+| A Price only (control) | EUR 1,000 | BTC, ETH | 2 deviations below | EUR 100 | 1 position, 1 buy a day |
+| B Price + volume (control) | EUR 1,000 | BTC, ETH | as A, with above-average volume | EUR 100 | 1 position, 1 buy a day |
+| C Aggressive | EUR 1,000 | BTC, ETH | 1.25 deviations below | EUR 400 | 2 positions, 4 buys a day |
+| D EUR 20 challenge | EUR 20 | 8 coins | 1.25 deviations below | 25% of the account | 4 positions, 8 buys a day |
+
+**Backtest result: no proven edge.** Net result over 180 days (3 July to 30 December 2026), replayed on hourly candles, with fresh accounts in each period:
+
+| Account | First 126 days | Last 54 days | Last 54 days without costs |
+| --- | --- | --- | --- |
+| A | +0.17% | -0.90% | -0.48% |
+| B | +0.35% | -0.65% | +0.03% |
+| C | -9.00% | -9.64% | -5.29% |
+| D | -10.04% | -8.85% | +0.50% |
+
+![Backtest results at normal costs, with both comparisons inconclusive](docs/crypto-backtest.png)
+
+Trading more often mostly paid more costs. The differences between accounts are inconclusive. You can rerun the test in the Crypto tab. The idea of testing small statistical effects is borrowed from Jim Simons; his fund's actual models are not public and are not used here.
+
+**How orders fill.** Live, an order fills on the first public trade after it was placed; a buy expires after 60 seconds. Small coins trade so rarely that many of account D's buys will expire, so its live result will differ from the backtest, which assumes every order fills at the hour's opening price. Decision times missed while the app is off are logged and never traded late.
 
 ## Alpaca paper workflow
 
@@ -177,6 +227,8 @@ The hub setup uses the same project, service and volume names as `compose.yaml`,
 
 ## What the app does
 
+- Shows what the paper accounts earned today, and why the bot bought, sold or skipped.
+- Simulates a crypto rebound strategy on public prices, with a cost-aware backtest.
 - Calculates euro hard-stop and trailing levels for simulation.
 - Creates a configurable three-level averaging ladder.
 - Requires a review step before a paper strategy can be armed.
@@ -190,7 +242,7 @@ Issues and pull requests are welcome. `main` is protected: every change goes thr
 
 ## Data sources and terms
 
-Every research source is free and public, and the app reads it at low volume for personal research. The SEC asks automated clients to identify themselves with a contact email (`GUARDRAIL_CONTACT`) and to stay under 10 requests a second; the app waits between calls to every host. Google Trends, StockTwits and ApeWisdom are read through the same endpoints their websites use. These are not documented public APIs, so they can change or refuse access at any time. Check each site's terms before using this beyond personal, educational use.
+Every source is free and public, and the app reads it at low volume for personal research. The SEC asks automated clients to identify themselves with a contact email (`GUARDRAIL_CONTACT`) and to stay under 10 requests a second; the app waits between calls to every host. Crypto prices come from the public Coinbase Exchange API. Google Trends, StockTwits and ApeWisdom are read through the same endpoints their websites use. These are not documented public APIs, so they can change or refuse access at any time. Check each site's terms before using this beyond personal, educational use.
 
 ## License
 

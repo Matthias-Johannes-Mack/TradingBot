@@ -1,17 +1,22 @@
 // Watchlist and autopilot panel. Loaded after app.js and reuses its helpers
 // ($, api, form, setBusy, brokerLine, euros, dollars).
-const ACTION_LABELS = { SELL: 'Sell next', HOLD: 'Holding', BUY: 'Buy next', BUY_BLOCKED: 'Buy candidate', WATCH: 'Watching', AVOID: 'Avoid', MUTED: 'Muted' };
+const ACTION_LABELS = { SELL: 'Exit review', HOLD: 'Holding', BUY: 'Buy candidate', BUY_BLOCKED: 'Entry blocked', WATCH: 'Watching', AVOID: 'Avoid', MUTED: 'Muted' };
 const SOURCE_TAGS = {
   insiders: ['I', 'SEC Form 4 insiders'], congress: ['H', 'US House disclosures'], contracts: ['C', 'Federal contracts'],
   trends: ['G', 'Google Trends'], retail: ['R', 'Reddit + StockTwits']
 };
 const SOURCE_NAMES = { insiders: 'Insider', congress: 'House', contracts: 'Contract', trends: 'Trends', retail: 'Retail' };
 const SETTING_FIELDS = ['min_score', 'min_sources', 'strong_score', 'budget_eur_per_position', 'max_positions', 'max_new_per_day',
-  'hard_floor_pct', 'trail_trigger_pct', 'trail_distance_pct', 'exit_score', 'cooldown_days', 'min_price_usd', 'min_iex_dollar_volume_usd'];
+  'hard_floor_pct', 'trail_trigger_pct', 'trail_distance_pct', 'exit_score', 'cooldown_days', 'min_price_usd', 'min_iex_dollar_volume_usd',
+  'max_risk_eur_per_position', 'max_total_exposure_eur', 'max_daily_loss_eur', 'max_drawdown_pct', 'entry_limit_buffer_bps',
+  'estimated_buy_fee_eur', 'estimated_sell_fee_eur', 'minimum_net_profit_eur'];
 let watchBoard = null;
 let watchFilter = 'all';
 let autopilotPreviewToken = null;
+let autopilotSettingsRevision = 0;
 let researchPoll = null;
+let autopilotProfiles = null;
+let profilesFailed = false;
 
 // US trading hours, shown in the viewer's own time zone. The open/closed state
 // is derived from the session times on every render, so it flips at the bell
@@ -89,7 +94,7 @@ function renderMarketHours() {
   if (!state) return;
   const open = Boolean(state.current);
   const session = state.current || state.next;
-  box.className = `market-hours ${open ? 'is-open' : 'is-closed'}`;
+  box.className = `card market-hours ${open ? 'is-open' : 'is-closed'}`;
   const head = el('div', 'mh-head');
   head.append(el('span', 'mh-pill', open ? 'US market open' : 'US market closed'));
   if (session) {
@@ -110,6 +115,7 @@ function renderMarketHours() {
     .map((item) => `${dayLabel(item.open_at)} ${localTime(item.open_at)}–${localTime(item.close_at)}${item.early_close ? ' (early close)' : ''}`);
   box.append(el('p', 'mh-foot', `${later.length ? `Then: ${later.join(' · ')}. ` : ''}The autopilot only buys and sells inside these hours. ${marketHours.note}`));
 }
+let performanceRefreshing = false;
 
 function ago(iso) {
   if (!iso) return 'never';
@@ -132,6 +138,123 @@ function el(tag, className, text) {
   return node;
 }
 
+function resultNumber(value) {
+  if ((typeof value !== 'number' && typeof value !== 'string') || String(value).trim() === '') return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+function resultMoney(value) {
+  const number = resultNumber(value);
+  return number === null ? '—' : euros(number);
+}
+function resultDate(value) {
+  const date = new Date(value);
+  return value && Number.isFinite(date.getTime()) ? date.toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
+}
+function resultTexts(value) {
+  return (Array.isArray(value) ? value : [value]).filter((item) => typeof item === 'string' && item.trim());
+}
+function resultMetric(label, value, emphasis = false) {
+  const metric = el('div', emphasis ? 'result-metric result-primary' : 'result-metric');
+  metric.append(el('dt', '', label), el('dd', '', value));
+  return metric;
+}
+
+function renderPerformanceChart(series) {
+  const figure = $('#performance-figure');
+  const area = $('#performance-chart');
+  area.replaceChildren();
+  figure.hidden = true;
+  const points = (Array.isArray(series) ? series : []).map((point) => ({ at: point.at, value: resultNumber(point.net_eur) }))
+    .filter((point) => point.value !== null);
+  if (points.length < 2) return;
+  const width = 640, height = 88, pad = 5;
+  const low = Math.min(0, ...points.map((point) => point.value));
+  const high = Math.max(0, ...points.map((point) => point.value));
+  const range = high - low || 1;
+  const x = (index) => pad + index * (width - 2 * pad) / (points.length - 1);
+  const y = (value) => height - pad - (value - low) * (height - 2 * pad) / range;
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  svg.setAttribute('preserveAspectRatio', 'none');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', `Cumulative realized net result by recorded exit, from ${resultMoney(points[0].value)} to ${resultMoney(points.at(-1).value)}. Minimum ${resultMoney(low)}, maximum ${resultMoney(high)}.`);
+  const zero = document.createElementNS(svg.namespaceURI, 'line');
+  [['x1', pad], ['x2', width - pad], ['y1', y(0)], ['y2', y(0)]].forEach(([key, value]) => zero.setAttribute(key, value));
+  zero.setAttribute('class', 'results-zero');
+  const path = document.createElementNS(svg.namespaceURI, 'path');
+  path.setAttribute('d', points.map((point, index) => `${index ? 'L' : 'M'}${x(index).toFixed(2)},${y(point.value).toFixed(2)}`).join(' '));
+  path.setAttribute('class', `results-line${points.at(-1).value < 0 ? ' negative' : ''}`);
+  svg.append(zero, path);
+  area.append(svg);
+  $('#performance-caption').textContent = `Cumulative net by recorded exit · ${resultDate(points[0].at)} – ${resultDate(points.at(-1).at)} · range ${resultMoney(low)} to ${resultMoney(high)}`;
+  figure.hidden = false;
+}
+
+function renderPerformance(data) {
+  const count = Math.max(0, resultNumber(data.closed_trades) || 0);
+  const hasResults = count > 0;
+  const metrics = $('#performance-metrics');
+  metrics.replaceChildren();
+  const winRate = resultNumber(data.win_rate_pct);
+  metrics.append(
+    resultMetric('Net after costs & tax', hasResults ? resultMoney(data.net_eur) : '—', true),
+    resultMetric('Recorded realized exits', String(count)),
+    resultMetric('Winning exits', hasResults && winRate !== null ? `${winRate.toLocaleString([], { maximumFractionDigits: 1 })}%` : '—'),
+    resultMetric('Realized net drawdown', hasResults ? resultMoney(data.max_drawdown_eur) : '—')
+  );
+  const net = resultNumber(data.net_eur);
+  metrics.firstElementChild.classList.toggle('negative', hasResults && net !== null && net < 0);
+  $('#performance-status').textContent = hasResults
+    ? `Updated ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}. Open-position gains and losses are not included.`
+    : 'No matched realized exits yet. Results appear after recorded paper fills close a known position; no performance claim yet.';
+  $('#performance-assessment').textContent = resultTexts(data.assessment).join(' ');
+  renderPerformanceChart(hasResults ? data.series : []);
+
+  const breakdown = $('#performance-breakdown');
+  breakdown.replaceChildren();
+  const profitFactor = resultNumber(data.profit_factor);
+  [
+    ['Gross realized', hasResults ? resultMoney(data.gross_eur) : '—'],
+    ['Estimated fees', hasResults ? resultMoney(data.fees_eur) : '—'],
+    ['Estimated tax', hasResults ? resultMoney(data.tax_eur) : '—'],
+    ['Average net per exit', hasResults ? resultMoney(data.expectancy_eur) : '—'],
+    ['Profit factor', hasResults && profitFactor !== null ? profitFactor.toLocaleString([], { maximumFractionDigits: 2 }) : '—'],
+    ['Excluded fills', String(Math.max(0, resultNumber(data.excluded_fills) || 0))]
+  ].forEach(([label, value]) => breakdown.append(brokerLine(label, value)));
+  const trades = (Array.isArray(data.trades) ? data.trades : []).slice(0, 50);
+  const rows = $('#performance-trade-rows');
+  rows.replaceChildren();
+  trades.forEach((trade) => {
+    const row = el('tr');
+    [resultDate(trade.exit_at), trade.symbol, trade.qty, resultMoney(trade.gross_eur), resultMoney(trade.fees_eur), resultMoney(trade.tax_eur), resultMoney(trade.net_eur)]
+      .forEach((value) => row.append(el('td', '', value ?? '—')));
+    rows.append(row);
+  });
+  $('#performance-trades').hidden = !trades.length;
+  const limitations = $('#performance-limitations');
+  limitations.replaceChildren();
+  const notes = resultTexts(data.limitations);
+  if (!notes.length) notes.push('These are estimated paper results, not a tax report or evidence of future returns. Observation-time ECB FX can differ from execution-time FX.');
+  notes.push('An exit may be partial. Missing ratios are shown as —, including a profit factor without recorded losses. Drawdown here excludes open positions.');
+  notes.forEach((note) => limitations.append(el('li', '', note)));
+}
+
+async function refreshPerformance() {
+  if (performanceRefreshing) return;
+  performanceRefreshing = true;
+  const button = $('#performance-refresh');
+  button.disabled = true;
+  try { renderPerformance(await api('/api/performance')); }
+  catch (error) { $('#performance-status').textContent = `Results could not refresh: ${sentence(error.message)} Any displayed figures are from the previous check.`; }
+  finally { performanceRefreshing = false; button.disabled = false; }
+}
+
+function showOverviewMessage(message) {
+  $('#overview-message').textContent = message;
+  $('#overview-message').hidden = !message;
+}
+
 function renderAutopilotBar(ap) {
   const bar = $('#autopilot-bar');
   bar.className = 'autopilot-bar' + (ap.enabled ? ' on' : '') + (ap.status === 'attention' ? ' attention' : '');
@@ -147,14 +270,15 @@ function renderAutopilotBar(ap) {
   }
   left.append(el('p', 'ap-message', message));
   const s = ap.settings;
-  left.append(el('p', 'ap-meta', `${ap.positions_used}/${s.max_positions} positions · ${ap.buys_today}/${s.max_new_per_day} buys today · €${s.budget_eur_per_position} each · checks every ${Math.round(ap.entry_interval_seconds / 60)} min in US market hours · last check ${ago(ap.last_checked_at)}`));
+  left.append(el('p', 'ap-meta', `${ap.positions_used}/${s.max_positions} positions · ${ap.buys_today}/${s.max_new_per_day} buys today · max €${s.budget_eur_per_position} each · checks every ${Math.round(ap.entry_interval_seconds / 60)} min in US market hours · last check ${ago(ap.last_checked_at)}`));
+  if (s.max_risk_eur_per_position !== undefined) left.append(el('p', 'ap-meta', `Stop risk ${resultMoney(s.max_risk_eur_per_position)}/position · exposure cap ${resultMoney(s.max_total_exposure_eur)} · new-entry halts at ${resultMoney(s.max_daily_loss_eur)} daily loss or ${s.max_drawdown_pct}% drawdown. Protective stops remain active.`));
   const button = el('button', ap.enabled ? 'outline' : 'primary small', ap.enabled ? 'Pause autopilot' : 'Set up autopilot');
   button.type = 'button';
   button.addEventListener('click', async () => {
-    if (!ap.enabled) { $('#autopilot-config').open = true; $('#autopilot-config').scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+    if (!ap.enabled) { showView('stocks'); $('#autopilot-config').open = true; $('#autopilot-config').scrollIntoView({ block: 'start' }); return; }
     setBusy(button, true, true);
     try { await api('/api/autopilot/pause', { method: 'POST' }); await refreshWatchlist(); }
-    catch (error) { $('#ap-result').textContent = error.message; }
+    catch (error) { showOverviewMessage(`The autopilot was not paused: ${error.message}`); }
     finally { setBusy(button, false); }
   });
   bar.append(left, button);
@@ -236,9 +360,10 @@ function renderWatchRow(row, thresholds) {
   const buttons = el('div', 'wr-buttons');
   buttons.append(watchButton('All evidence', () => showEvidence(row.symbol)));
   buttons.append(watchButton('Load in planner', async () => {
+    showView('manual');
     form.elements.symbol.value = row.symbol;
     form.dispatchEvent(new Event('input', { bubbles: true }));
-    form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    form.scrollIntoView({ block: 'start' });
   }));
   if (row.origin === 'radar') buttons.append(watchButton('Add to watchlist', async () => { await api('/api/watchlist', { method: 'POST', body: JSON.stringify({ symbol: row.symbol }) }); await refreshWatchlist(); }));
   else if (row.muted) buttons.append(watchButton('Unmute', async () => { await api(`/api/watchlist/${encodeURIComponent(row.symbol)}/mute`, { method: 'POST', body: JSON.stringify({ muted: false }) }); await refreshWatchlist(); }));
@@ -283,10 +408,61 @@ function renderDecisions(list) {
 function fillSettings(settings) {
   const config = $('#autopilot-form');
   if (config.dataset.touched === 'true') return;
-  SETTING_FIELDS.forEach((field) => { if (config.elements[field]) config.elements[field].value = settings[field]; });
+  SETTING_FIELDS.forEach((field) => { if (config.elements[field] && settings[field] !== undefined) config.elements[field].value = settings[field]; });
   config.elements.block_on_caution.checked = settings.block_on_caution;
   config.elements.exit_on_bearish_evidence.checked = settings.exit_on_bearish_evidence;
+  renderProfiles();
 }
+
+// Risk profiles. Choosing one is the same as typing its values: it goes through the form's
+// own input handler, so an open preview becomes invalid and must be made again.
+const PROFILE_ROWS = [
+  ['Max exposure', 'max_total_exposure_eur', euros],
+  ['Stop risk per position', 'max_risk_eur_per_position', euros],
+  ['New buys per day', 'max_new_per_day', String],
+  ['Daily loss halt', 'max_daily_loss_eur', euros]
+];
+function matchingProfile() {
+  const current = settingsPayload();
+  return Object.keys(autopilotProfiles || {}).find((name) => Object.entries(autopilotProfiles[name]).every(([key, value]) =>
+    typeof value === 'boolean' ? current[key] === value : Number(value) === current[key]));
+}
+function renderProfiles() {
+  const ready = Boolean(autopilotProfiles?.balanced && autopilotProfiles?.aggressive);
+  const match = ready ? matchingProfile() : undefined;
+  document.querySelectorAll('#profile-buttons button').forEach((button) => {
+    button.disabled = !ready;
+    button.setAttribute('aria-pressed', String(button.dataset.profile === match));
+  });
+  const names = { balanced: 'Balanced', aggressive: 'Aggressive' };
+  const label = ready ? `In the form: ${names[match] || 'Custom'}` : profilesFailed ? 'Profiles not available' : 'Loading profiles…';
+  if ($('#profile-state').textContent !== label) $('#profile-state').textContent = label;
+  $('#profile-table').hidden = !ready;
+  if (!ready) return;
+  const current = settingsPayload();
+  $('#profile-rows').replaceChildren(...PROFILE_ROWS.map(([title, key, format]) => {
+    const row = el('tr');
+    const head = el('th', '', title); head.scope = 'row';
+    row.append(head, ...[autopilotProfiles.balanced, autopilotProfiles.aggressive, current].map((source) => el('td', '', format(Number(source[key])))));
+    return row;
+  }));
+}
+async function loadProfiles() {
+  if (autopilotProfiles) return;
+  try { autopilotProfiles = (await api('/api/autopilot')).profiles || null; } catch (error) { autopilotProfiles = null; }
+  profilesFailed = !autopilotProfiles;
+  renderProfiles();
+}
+document.querySelectorAll('#profile-buttons button').forEach((button) => button.addEventListener('click', () => {
+  const config = $('#autopilot-form');
+  Object.entries(autopilotProfiles[button.dataset.profile]).forEach(([key, value]) => {
+    const input = config.elements[key];
+    if (!input) return;
+    if (input.type === 'checkbox') input.checked = value; else input.value = Number(value);
+  });
+  config.dispatchEvent(new Event('input', { bubbles: true }));
+  $('#ap-result').textContent = 'Profile filled in. Preview it to check the limits before switching it on.';
+}));
 function settingsPayload() {
   const config = $('#autopilot-form');
   const payload = {};
@@ -297,6 +473,7 @@ function settingsPayload() {
 }
 
 async function refreshWatchlist() {
+  const performanceRefresh = refreshPerformance();
   try {
     watchBoard = await api('/api/watchlist');
     marketHours = watchBoard.market || null;
@@ -307,8 +484,15 @@ async function refreshWatchlist() {
     renderDecisions(watchBoard.decisions);
     fillSettings(watchBoard.autopilot.settings);
     $('#watch-message').textContent = '';
+    showOverviewMessage('');
+    renderActivityFeed();
+    loadProfiles();
     if (watchBoard.research.refresh_running && !researchPoll) researchPoll = setInterval(pollResearch, 4000);
-  } catch (error) { $('#watch-message').textContent = error.message; }
+  } catch (error) {
+    $('#watch-message').textContent = error.message;
+    showOverviewMessage(`The autopilot state could not refresh: ${sentence(error.message)}${watchBoard ? ' The state shown is from the previous check.' : ''}`);
+    if (!watchBoard) { $('#autopilot-bar .ap-state span').textContent = 'Autopilot state unknown'; renderActivityFeed(); }
+  } finally { await performanceRefresh; }
 }
 async function pollResearch() {
   try {
@@ -323,6 +507,7 @@ async function showEvidence(symbol) {
   $('#evidence-title').textContent = symbol;
   box.replaceChildren(el('p', 'evidence-summary', 'Loading evidence…'));
   $('#evidence-modal').hidden = false;
+  $('#close-evidence').focus();
   const data = await api(`/api/watchlist/${encodeURIComponent(symbol)}/evidence`);
   box.replaceChildren();
   $('#evidence-title').textContent = `${symbol}${data.name ? ' · ' + data.name : ''}`;
@@ -364,6 +549,7 @@ $('#watch-add').addEventListener('submit', async (event) => {
   } catch (error) { $('#watch-message').textContent = error.message; }
 });
 $('#watch-reload').addEventListener('click', refreshWatchlist);
+$('#performance-refresh').addEventListener('click', refreshPerformance);
 $('#research-refresh').addEventListener('click', async () => {
   try {
     await api('/api/research/refresh', { method: 'POST', body: JSON.stringify({}) });
@@ -373,10 +559,13 @@ $('#research-refresh').addEventListener('click', async () => {
   } catch (error) { $('#watch-message').textContent = error.message; }
 });
 $('#autopilot-form').addEventListener('input', () => {
+  autopilotSettingsRevision += 1;
   $('#autopilot-form').dataset.touched = 'true';
   autopilotPreviewToken = null;
   $('#ap-preview').hidden = true;
   $('#ap-ack').checked = false;
+  $('#ap-activate').disabled = true;
+  renderProfiles();
 });
 $('#autopilot-form').addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -384,17 +573,24 @@ $('#autopilot-form').addEventListener('submit', async (event) => {
   setBusy(button, true, true);
   autopilotPreviewToken = null;
   $('#ap-preview').hidden = true;
+  const settingsRevision = autopilotSettingsRevision;
   try {
     const response = await api('/api/autopilot/preview', { method: 'POST', body: JSON.stringify(settingsPayload()) });
+    if (settingsRevision !== autopilotSettingsRevision) { $('#ap-result').textContent = 'Settings changed while previewing. Preview the updated limits before activation.'; return; }
     autopilotPreviewToken = response.preview_token;
     const summary = response.summary;
     const details = $('#ap-preview-details');
     details.replaceChildren();
     details.append(brokerLine('Paper account equity', dollars(summary.account_equity_usd || 0)));
-    details.append(brokerLine('Per position', `€${summary.settings.budget_eur_per_position} ≈ ${dollars(summary.budget_usd_per_position)} (ECB ${summary.fx.reference_date})`));
+    details.append(brokerLine('Per-position ceiling', `€${summary.settings.budget_eur_per_position} ≈ ${dollars(summary.budget_usd_per_position)} (ECB ${summary.fx.reference_date})`));
     details.append(brokerLine('Maximum exposure', `${euros(summary.max_exposure_eur)} across ${summary.settings.max_positions} positions`));
-    details.append(brokerLine('Loss if every stop fills at its level', euros(summary.stop_loss_at_full_exposure_eur)));
-    details.append(brokerLine('Would buy now', summary.candidates_now.length ? summary.candidates_now.join(', ') : 'nothing yet: no symbol clears every gate'));
+    details.append(brokerLine('Stop-level loss estimate (not a cap)', euros(summary.stop_loss_at_full_exposure_eur)));
+    if (summary.settings.max_risk_eur_per_position !== undefined) {
+      details.append(brokerLine('Risk sizing', `${resultMoney(summary.settings.max_risk_eur_per_position)} estimated stop risk per position; whole shares, cash only`));
+      details.append(brokerLine('New-entry circuit-breakers', `${resultMoney(summary.settings.max_daily_loss_eur)} daily loss · ${summary.settings.max_drawdown_pct}% drawdown`));
+      details.append(brokerLine('Evidence-exit minimum', `${resultMoney(summary.settings.minimum_net_profit_eur)} after estimated fees and tax; IOC limit only`));
+    }
+    details.append(brokerLine('Research candidates (execution checks pending)', summary.candidates_now.length ? summary.candidates_now.join(', ') : 'none currently qualify'));
     details.append(brokerLine('US market', summary.market_open_now ? 'open now' : 'closed; waits for the open'));
     summary.warnings.forEach((warning) => details.append(el('p', 'broker-warning', warning)));
     $('#ap-ack').checked = false;
@@ -422,6 +618,7 @@ $('#close-evidence').addEventListener('click', () => { $('#evidence-modal').hidd
 $('#evidence-modal').addEventListener('click', (event) => { if (event.target.id === 'evidence-modal') $('#evidence-modal').hidden = true; });
 document.addEventListener('keydown', (event) => { if (event.key === 'Escape') $('#evidence-modal').hidden = true; });
 
-refreshWatchlist();
+// After every script has run: the feed and the crypto view live in later files.
+window.addEventListener('DOMContentLoaded', refreshWatchlist);
 setInterval(() => { if (!document.hidden) refreshWatchlist(); }, 30000);
 setInterval(() => { if (!document.hidden) renderMarketHours(); }, 20000);

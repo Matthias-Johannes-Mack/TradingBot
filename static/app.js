@@ -3,6 +3,40 @@ const form = $('#strategy-form');
 const previewEmpty = $('#preview-empty');
 const previewContent = $('#preview-content');
 const orders = $('#orders');
+
+// Main sections. The URL hash is the single source of truth, so reload, links and back all work.
+const VIEWS = ['overview', 'stocks', 'crypto', 'manual'];
+function currentView() { const name = location.hash.slice(1); return VIEWS.includes(name) ? name : 'overview'; }
+function applyView() {
+  const name = currentView();
+  VIEWS.forEach((view) => {
+    const tab = $(`#tab-${view}`);
+    tab.setAttribute('aria-selected', String(view === name));
+    tab.tabIndex = view === name ? 0 : -1;
+    $(`#view-${view}`).hidden = view !== name;
+  });
+  window.dispatchEvent(new CustomEvent('viewshown', { detail: name }));
+}
+function showView(name) {
+  if (currentView() === name) return;
+  history.pushState(null, '', `#${name}`);
+  applyView();
+}
+window.addEventListener('hashchange', () => { applyView(); window.scrollTo(0, 0); });
+window.addEventListener('popstate', applyView);
+document.querySelectorAll('a[href^="#"]').forEach((link) => link.addEventListener('click', (event) => {
+  event.preventDefault();
+  showView(link.hash.slice(1));
+  window.scrollTo(0, 0);
+}));
+$('.tabs').addEventListener('keydown', (event) => {
+  const index = VIEWS.indexOf(currentView());
+  const next = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: VIEWS.length - 1 }[event.key];
+  if (next === undefined) return;
+  event.preventDefault();
+  showView(VIEWS[(next + VIEWS.length) % VIEWS.length]);
+  $(`#tab-${currentView()}`).focus();
+});
 const arm = $('#arm');
 const explain = $('#explain');
 const tickButton = $('#send-tick');
@@ -33,12 +67,21 @@ function strategyPayload() {
   };
 }
 function euros(amount) { return new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' }).format(amount); }
+// A signed amount and its meaning in words, both taken from the rounded value.
+function cents(amount) { return Math.round(Number(amount) * 100); }
+function signedEuros(amount) { return new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR', signDisplay: 'exceptZero' }).format(cents(amount) / 100); }
+function gainClass(amount) { return cents(amount) > 0 ? 'gain' : cents(amount) < 0 ? 'loss' : ''; }
+function gainWord(amount) { return cents(amount) > 0 ? 'Gain' : cents(amount) < 0 ? 'Loss' : 'No change'; }
+function sentence(text) { return /[.!?]$/.test(text) ? text : `${text}.`; }
 function dollars(amount) { return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount); }
 function setBusy(button, busy, label) { button.disabled = busy; if (label) button.dataset.label = button.textContent; button.textContent = busy ? 'Working…' : (button.dataset.label || button.textContent); }
 async function api(path, options = {}) {
   const response = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...options });
-  const payload = await response.json();
-  if (!response.ok) throw new Error(payload.detail || 'Something went wrong.');
+  const payload = await response.json().catch(() => null);
+  if (!response.ok || payload === null) {
+    const detail = payload?.detail;
+    throw new Error(Array.isArray(detail) ? detail.map((item) => item.msg).join(' ') : detail || `The app did not answer as expected (${response.status}).`);
+  }
   return payload;
 }
 function addOrder(order) {
@@ -46,7 +89,11 @@ function addOrder(order) {
   card.className = 'order ' + order.side.toLowerCase();
   const top = document.createElement('div');
   top.className = 'order-top';
-  top.innerHTML = `<strong>${order.side} · ${order.order_type.replace('_', ' ')}</strong><span>${order.status}</span>`;
+  const kind = document.createElement('strong');
+  kind.textContent = `${order.side} · ${order.order_type.replace('_', ' ')}`;
+  const state = document.createElement('span');
+  state.textContent = order.status;
+  top.append(kind, state);
   const price = document.createElement('div');
   price.className = 'order-price';
   price.textContent = order.price ? euros(order.price) : 'Dynamic price';
@@ -163,6 +210,7 @@ arm.addEventListener('click', async () => {
 });
 explain.addEventListener('click', async () => {
   $('#modal').hidden = false;
+  $('#close-modal').focus();
   $('#explanation').textContent = 'Asking your local Ollama model…';
   setBusy(explain, true, true);
   try {
@@ -181,7 +229,7 @@ tickButton.addEventListener('click', async () => {
     renderActivity(response.activities);
     $('#monitor-status').textContent = response.closed ? 'Closed (simulated)' : 'Armed';
     if (response.closed) { $('#monitor-status').className = 'badge muted'; tickButton.disabled = true; }
-  } catch (error) { $('#activity').innerHTML = `<p>${error.message}</p>`; }
+  } catch (error) { const note = document.createElement('p'); note.textContent = error.message; $('#activity').replaceChildren(note); }
   finally { setBusy(tickButton, false); }
 });
 $('#reset').addEventListener('click', () => { form.reset(); strategyId = null; currentPreview = null; brokerPreviewSummary = null; previewEmpty.hidden = false; previewContent.hidden = true; previewEmpty.textContent = 'Fill in your position to preview the paper orders.'; arm.disabled = true; explain.disabled = true; tickButton.disabled = true; $('#activity').innerHTML = '<p>No paper activity yet.</p>'; drawChart(); });
@@ -210,6 +258,8 @@ function brokerLine(label, value) {
   return row;
 }
 
+function cssColor(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
 function chartLines() {
   const fx = Number(brokerStatus?.fx?.usd_per_eur || 0);
   const result = [];
@@ -218,22 +268,22 @@ function chartLines() {
   };
   (brokerStatus?.open_orders || []).forEach((order) => {
     const price = Number(order.stop_price || order.limit_price || 0);
-    if (price) add(`Open ${order.side} ${order.type}`, price, order.side === 'sell' ? '#9d2f55' : '#345ac0');
+    if (price) add(`Open ${order.side} ${order.type}`, price, cssColor(order.side === 'sell' ? '--level-sell' : '--level-buy'));
   });
   const symbol = strategyPayload().symbol.trim().toUpperCase();
   if (brokerPreviewSummary?.symbol === symbol && brokerPreviewSummary.price_usd) {
-    add(`Preview ${brokerPreviewSummary.side} ${brokerPreviewSummary.order_type}`, Number(brokerPreviewSummary.price_usd), '#8c4fba', true);
+    add(`Preview ${brokerPreviewSummary.side} ${brokerPreviewSummary.order_type}`, Number(brokerPreviewSummary.price_usd), cssColor('--level-preview'), true);
   }
   if (brokerPreviewSummary?.symbol === symbol && brokerPreviewSummary.kind === 'take_profit_limit' && brokerTaxAnalysis && fx > 0) {
-    add('After-tax minimum est.', Number(brokerTaxAnalysis.minimum_exit_eur_per_share) * fx, '#6c3da2', true);
+    add('After-tax minimum est.', Number(brokerTaxAnalysis.minimum_exit_eur_per_share) * fx, cssColor('--level-tax'), true);
   }
   if ($('#chart-overlays').value === 'plan' && currentPreview?.strategy.symbol === symbol && fx > 0) {
-    add('Plan hard stop', Number(currentPreview.hard_stop_price) * fx, '#cf5b50', true);
-    add('Plan trail starts', Number(currentPreview.trailing_trigger_price) * fx, '#0d8d80', true);
+    add('Plan hard stop', Number(currentPreview.hard_stop_price) * fx, cssColor('--level-stop'), true);
+    add('Plan trail starts', Number(currentPreview.trailing_trigger_price) * fx, cssColor('--level-trail'), true);
     currentPreview.orders.filter((order) => order.id.startsWith('ladder-') && order.status !== 'BLOCKED').forEach((order) => {
-      add(`Plan ${order.id}`, Number(order.price) * fx, '#a87924', true);
+      add(`Plan ${order.id}`, Number(order.price) * fx, cssColor('--level-ladder'), true);
     });
-    add('After-tax target est.', Number(currentPreview.tax_analysis?.minimum_exit_eur_per_share) * fx, '#6c3da2', true);
+    add('After-tax target est.', Number(currentPreview.tax_analysis?.minimum_exit_eur_per_share) * fx, cssColor('--level-tax'), true);
   }
   return result;
 }
@@ -241,7 +291,8 @@ function chartLines() {
 function drawChart() {
   if (!chartData?.bars?.length) return;
   const canvas = $('#broker-chart');
-  const width = Math.max(320, canvas.clientWidth);
+  if (!canvas.clientWidth) return; // Hidden tab: showView draws it once it has a size.
+  const width = canvas.clientWidth;
   const height = 370;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   canvas.width = Math.round(width * dpr);
@@ -259,21 +310,22 @@ function drawChart() {
   const yMax = candleMax + padding;
   const left = 52, right = width - 36, top = 20, bottom = height - 35;
   const y = (price) => bottom - (price - yMin) / (yMax - yMin) * (bottom - top);
-  ctx.font = '11px system-ui, sans-serif';
+  const muted = cssColor('--muted'), up = cssColor('--candle-up'), down = cssColor('--candle-down');
+  ctx.font = '12px system-ui, sans-serif';
   ctx.textAlign = 'right';
   for (let tick = 0; tick <= 4; tick++) {
     const value = yMin + (yMax - yMin) * tick / 4;
     const yy = y(value);
-    ctx.strokeStyle = '#e3ebea'; ctx.lineWidth = 1; ctx.setLineDash([]);
+    ctx.strokeStyle = cssColor('--line'); ctx.lineWidth = 1; ctx.setLineDash([]);
     ctx.beginPath(); ctx.moveTo(left, yy); ctx.lineTo(right, yy); ctx.stroke();
-    ctx.fillStyle = '#687c81'; ctx.fillText(value.toFixed(2), left - 6, yy + 4);
+    ctx.fillStyle = muted; ctx.fillText(value.toFixed(2), left - 6, yy + 4);
   }
   const step = (right - left) / bars.length;
   bars.forEach((bar, index) => {
     const x = left + (index + 0.5) * step;
     const open = Number(bar.o), close = Number(bar.c);
     const rising = close >= open;
-    ctx.strokeStyle = rising ? '#0a887b' : '#c2574d';
+    ctx.strokeStyle = rising ? up : down;
     ctx.fillStyle = ctx.strokeStyle;
     ctx.lineWidth = 1.2;
     ctx.beginPath(); ctx.moveTo(x, y(Number(bar.h))); ctx.lineTo(x, y(Number(bar.l))); ctx.stroke();
@@ -281,9 +333,10 @@ function drawChart() {
     ctx.fillRect(x - Math.max(1.2, Math.min(4, step * 0.35)), bodyTop,
       Math.max(2.4, Math.min(8, step * 0.7)), Math.max(1.5, Math.abs(y(open) - y(close))));
   });
-  ctx.textAlign = 'center'; ctx.fillStyle = '#687c81';
-  [0, Math.floor((bars.length - 1) / 2), bars.length - 1].forEach((index) => {
+  ctx.fillStyle = muted;
+  (width < 480 ? [0, bars.length - 1] : [0, Math.floor((bars.length - 1) / 2), bars.length - 1]).forEach((index) => {
     const bar = bars[index];
+    ctx.textAlign = index === 0 ? 'left' : index === bars.length - 1 ? 'right' : 'center';
     ctx.fillText(new Date(bar.t).toLocaleString([], chartData.timeframe === '1Day' ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }), left + (index + 0.5) * step, bottom + 18);
   });
   const legend = $('#chart-legend');
@@ -523,6 +576,8 @@ $('#automation-activate').addEventListener('click', async () => {
 });
 $('#refresh-automation').addEventListener('click', refreshAutomation);
 
+document.addEventListener('keydown', (event) => { if (event.key === 'Escape') $('#modal').hidden = true; });
+applyView();
 refreshBroker();
 refreshChart();
 refreshAutomation();
@@ -532,3 +587,5 @@ setInterval(() => { if (!document.hidden) refreshAutomation(); }, 30000);
 $('#chart-timeframe').addEventListener('change', refreshChart);
 $('#chart-overlays').addEventListener('change', drawChart);
 window.addEventListener('resize', drawChart);
+window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', drawChart);
+window.addEventListener('viewshown', (event) => { if (event.detail === 'manual') drawChart(); });
