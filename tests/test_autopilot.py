@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
@@ -8,12 +9,13 @@ from fastapi.testclient import TestClient
 
 import app.main as main
 from app import autopilot, research, watchlist
-from app.automation import list_plans, run_cycle
+from app.automation import activate_plan, list_plans, run_cycle
 from app.autopilot import AutopilotSettings
 from app.broker import BrokerError
+from app.strategy import StrategyInput
 from tests.test_research import signal, use_fake_universe
 
-RATE = {"usd_per_eur": "1.10", "reference_date": "2026-09-18", "source": "ECB daily reference rate"}
+RATE = {"usd_per_eur": "1.10", "reference_date": datetime.now(timezone.utc).date().isoformat(), "source": "ECB daily reference rate"}
 
 
 class FakeBroker:
@@ -28,6 +30,8 @@ class FakeBroker:
         self.cancels: list[str] = []
         self.daily_volume = 50_000
         self.reject_next = False
+        self.equity = "100000"
+        self.cash = "100000"
 
     def __enter__(self):
         return self
@@ -40,7 +44,7 @@ class FakeBroker:
 
     def account(self):
         return {"status": "ACTIVE", "currency": "USD", "trading_blocked": False, "account_blocked": False,
-                "equity": "100000", "buying_power": "100000"}
+                "equity": self.equity, "cash": self.cash, "buying_power": "100000"}
 
     def asset(self, symbol):
         return {"class": "us_equity", "tradable": True, "status": "active", "symbol": symbol}
@@ -50,6 +54,12 @@ class FakeBroker:
 
     def open_orders(self, symbol):
         return [order for order in self.orders if order["symbol"] == symbol and order["status"] in {"new", "accepted"}]
+
+    def all_positions(self):
+        return [{**p, "market_value": str(float(p["qty"]) * self.prices[p["symbol"]])} for p in self.positions.values()]
+
+    def all_open_orders(self):
+        return [order for order in self.orders if order["status"] in {"new", "accepted"}]
 
     def latest_trade(self, symbol):
         return {"p": self.prices[symbol], "t": datetime.now(timezone.utc).isoformat()}
@@ -68,7 +78,7 @@ class FakeBroker:
             self.reject_next = False
             raise BrokerError("Alpaca: insufficient qty", 502)
         order = {**payload, "id": f"order-{len(self.orders) + 1}", "status": "accepted"}
-        if payload["type"] == "market":
+        if payload["type"] == "market" or payload.get("time_in_force") == "ioc":
             order.update(status="filled", filled_qty=payload["qty"], filled_avg_price=str(self.prices[payload["symbol"]]))
             qty = float(payload["qty"]) * (1 if payload["side"] == "buy" else -1)
             held = float(self.positions.get(payload["symbol"], {}).get("qty", 0)) + qty
@@ -92,7 +102,7 @@ class FakeBroker:
 
     def fill_stop(self, symbol):
         stop = next(order for order in self.orders if order["symbol"] == symbol and order["type"] == "stop")
-        stop.update(status="filled", filled_avg_price=stop["stop_price"])
+        stop.update(status="filled", filled_avg_price=stop["stop_price"], filled_qty=stop["qty"])
         self.positions.pop(symbol, None)
 
 
@@ -104,6 +114,11 @@ class AutopilotTests(unittest.TestCase):
         self.path = Path(self.directory.name) / "state.sqlite"
         self.broker = FakeBroker()
         autopilot.init_db(self.path)
+        # Directly injected research fixtures emulate healthy completed fetches.
+        now = datetime.now(timezone.utc).isoformat()
+        with research._connect(self.path) as db:
+            for source in research.SOURCES:
+                db.execute("INSERT INTO source_runs (source, started_at, finished_at, status) VALUES (?, ?, ?, 'ok')", (source, now, now))
         with autopilot._screen_lock:
             autopilot._screen_cache.clear()
 
@@ -130,20 +145,21 @@ class AutopilotTests(unittest.TestCase):
         self.strong("NVDA")
         autopilot.activate(self.path, AutopilotSettings(budget_eur_per_position=500))
         self.cycle()
-        self.assertEqual(len(self.broker.submissions), 1)
+        self.assertEqual(len(self.broker.submissions), 2)  # Buy then same-cycle protection.
         buy = self.broker.submissions[0]
-        # EUR 500 at 1.10 USD/EUR is USD 550, which buys 5 whole shares at USD 100.
-        self.assertEqual((buy["symbol"], buy["side"], buy["type"], buy["qty"]), ("NVDA", "buy", "market", "5"))
+        # EUR 25 stop-risk budget, not just EUR 500 notional, limits this to 3 shares.
+        self.assertEqual((buy["symbol"], buy["side"], buy["type"], buy["qty"]), ("NVDA", "buy", "limit", "3"))
+        self.assertEqual((buy["time_in_force"], buy["limit_price"]), ("ioc", "100.10"))
         self.assertTrue(buy["client_order_id"].startswith("guardrail-autopilot-buy-"))
         plan = next(plan for plan in list_plans(self.path) if plan["symbol"] == "NVDA")
         self.assertEqual((plan["origin"], plan["active"]), ("autopilot", True))
         decision = autopilot.decisions(self.path, symbol="NVDA")[0]
-        self.assertEqual((decision["action"], decision["state"]), ("buy", "submitted"))
+        self.assertEqual((decision["action"], decision["state"]), ("buy", "filled"))
         self.assertTrue(decision["evidence"])
         # The normal plan worker then places the protective stop 8% below the fill.
         run_cycle(self.path, broker_factory=lambda: self.broker)
         stop = self.broker.submissions[-1]
-        self.assertEqual((stop["type"], stop["stop_price"], stop["qty"]), ("stop", "92.00", "5"))
+        self.assertEqual((stop["type"], stop["stop_price"], stop["qty"]), ("stop", "92.00", "3"))
         self.cycle()
         self.assertEqual(autopilot.decisions(self.path, symbol="NVDA")[0]["state"], "filled")
         self.assertEqual(autopilot.board(self.path)["rows"][0]["action"], "HOLD")
@@ -207,7 +223,10 @@ class AutopilotTests(unittest.TestCase):
                        ((datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(),))
         self.cycle()
         self.assertEqual(self.broker.submissions, [])
-        self.assertEqual(autopilot.decisions(self.path, symbol="NVDA")[0]["state"], "failed")
+        self.assertEqual(autopilot.decisions(self.path, symbol="NVDA")[0]["state"], "uncertain")
+        self.force_scan()
+        self.cycle()
+        self.assertEqual(self.broker.submissions, [])
 
     def test_stop_out_closes_the_plan_and_starts_a_cooldown(self):
         self.strong("NVDA")
@@ -230,6 +249,7 @@ class AutopilotTests(unittest.TestCase):
         self.strong("NVDA")
         autopilot.activate(self.path, AutopilotSettings())
         self.cycle()
+        self.broker.prices["NVDA"] = 110
         run_cycle(self.path, broker_factory=lambda: self.broker)
         stop = next(order for order in self.broker.orders if order["type"] == "stop")
         research.store(self.path, [signal("NVDA", "insiders", -1, 1.0, key=f"sell{i}") for i in range(6)]
@@ -238,7 +258,7 @@ class AutopilotTests(unittest.TestCase):
         self.cycle()
         self.assertEqual(self.broker.cancels, [stop["id"]])
         sell = self.broker.submissions[-1]
-        self.assertEqual((sell["side"], sell["type"], sell["qty"]), ("sell", "market", "5"))
+        self.assertEqual((sell["side"], sell["type"], sell["qty"], sell["time_in_force"]), ("sell", "limit", "3", "ioc"))
         self.assertNotIn("NVDA", self.broker.positions)
         self.cycle()
         plan = next(plan for plan in list_plans(self.path) if plan["symbol"] == "NVDA")
@@ -251,6 +271,53 @@ class AutopilotTests(unittest.TestCase):
         self.cycle()
         self.assertEqual(self.broker.submissions, [])
         self.assertEqual(autopilot.state(self.path)["status"], "waiting_for_market")
+
+
+class ProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / "state.sqlite"
+
+    def test_profiles_match_the_agreed_limits_and_keep_every_gate(self):
+        self.assertEqual(autopilot.PROFILES["balanced"], AutopilotSettings())
+        balanced, aggressive = autopilot.profiles()["balanced"], autopilot.profiles()["aggressive"]
+        self.assertEqual({key: value for key, value in aggressive.items() if value != balanced[key]}, {
+            "min_score": 63, "strong_score": 74, "cooldown_days": 4, "budget_eur_per_position": "1000",
+            "max_positions": 8, "max_new_per_day": 5, "max_risk_eur_per_position": "75",
+            "max_total_exposure_eur": "8000", "max_daily_loss_eur": "300", "max_drawdown_pct": 10,
+            "entry_limit_buffer_bps": 25, "hard_floor_pct": 7, "trail_trigger_pct": 5, "trail_distance_pct": 4})
+        self.assertEqual(aggressive["min_sources"], 2)
+        self.assertTrue(aggressive["block_on_caution"])
+        self.assertTrue(aggressive["exit_on_bearish_evidence"])
+
+    def test_new_database_is_seeded_aggressive_but_off(self):
+        current = autopilot.state(self.path)
+        self.assertEqual(current["settings"], autopilot.profiles()["aggressive"])
+        self.assertEqual((current["enabled"], current["status"], current["activated_at"]), (False, "off", None))
+
+    def test_stored_settings_are_never_changed(self):
+        autopilot.init_db(self.path)
+        stored = AutopilotSettings(max_positions=3)
+        autopilot._set_state(self.path, settings_json=stored.model_dump_json())
+        autopilot.init_db(self.path)
+        self.assertEqual(autopilot.settings_of(self.path), stored)
+
+    def test_database_with_plans_from_before_the_autopilot_keeps_balanced_limits(self):
+        activate_plan(self.path, StrategyInput(symbol="NVDA", shares_owned=1, entry_price=100, current_price=100))
+        self.assertEqual(autopilot.settings_of(self.path), AutopilotSettings())
+        self.assertFalse(autopilot.state(self.path)["enabled"])
+
+    def test_aggressive_profile_is_still_stopped_by_caution_flags_and_the_loss_limit(self):
+        settings = autopilot.PROFILES["aggressive"]
+        row = {"symbol": "NVDA", "score": 90, "conviction": 3, "caution_kinds": ["trends_spike"]}
+        context = {"enabled": True, "autopilot_plans": {}, "manual_plans": set(), "muted": {}, "cooldowns": {},
+                   "capacity_left": 8, "buys_left_today": 5}
+        self.assertEqual(autopilot.classify(row, settings, context)[0], "WATCH")
+        self.assertEqual(autopilot.classify({**row, "caution_kinds": []}, settings, context)[0], "BUY")
+        autopilot.init_db(self.path)
+        self.assertEqual(autopilot.risk.circuit(self.path, {"equity": "10000"}, Decimal("1"), settings), [])
+        self.assertIn("Daily", autopilot.risk.circuit(self.path, {"equity": "9700"}, Decimal("1"), settings)[0])
 
 
 class WatchlistApiTests(unittest.TestCase):
@@ -294,6 +361,16 @@ class WatchlistApiTests(unittest.TestCase):
         reused = self.client.post("/api/autopilot/activate", json={"preview_token": token, "acknowledge_auto_orders": True})
         self.assertEqual(reused.status_code, 409)
         self.assertFalse(self.client.post("/api/autopilot/pause").json()["autopilot"]["enabled"])
+
+    def test_profiles_are_exposed_and_only_apply_after_preview_and_authorisation(self):
+        body = self.client.get("/api/autopilot").json()
+        self.assertEqual(body["profiles"], autopilot.profiles())
+        self.assertEqual(body["defaults"], body["profiles"]["balanced"])
+        self.assertFalse(body["autopilot"]["enabled"])
+        preview = self.client.post("/api/autopilot/preview", json=body["profiles"]["aggressive"]).json()
+        self.assertEqual(preview["summary"]["max_exposure_eur"], "8000.00")
+        self.assertEqual(preview["summary"]["stop_loss_at_full_exposure_eur"], "560.00")
+        self.assertFalse(self.client.get("/api/autopilot").json()["autopilot"]["enabled"])
 
     def test_invalid_settings_are_rejected(self):
         response = self.client.post("/api/autopilot/preview", json={"min_score": 90, "strong_score": 70})

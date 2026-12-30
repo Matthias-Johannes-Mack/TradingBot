@@ -24,7 +24,7 @@ from app.broker import AlpacaPaperBroker, BrokerError, PAPER_API_URL, decimal_te
 from app.strategy import PaperStrategy, PaperTick, PlanPreview, StrategyInput, build_preview
 from app.tax import amount, analysis, exit_estimate, TaxSettings
 from app.automation import AutomationWorker, activate_plan, list_plans, pause_plan
-from app import autopilot, market, research, watchlist
+from app import autopilot, crypto, daily, market, research, watchlist
 from app.autopilot import AutopilotSettings
 from app.research import ResearchWorker
 from app.sources import tickers
@@ -277,14 +277,22 @@ def explain_with_local_llm(preview: PlanPreview) -> str:
     return content if isinstance(content, str) else str(content)
 
 
+def switched_on(variable: str) -> bool:
+    return os.getenv(variable, "on").strip().lower() not in {"off", "0", "false"}
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     worker = AutomationWorker(AUTOMATION_DB, after_cycle=autopilot.run_cycle)
     researcher = ResearchWorker(AUTOMATION_DB, symbols=lambda: watchlist.focus_symbols(AUTOMATION_DB))
+    crypto_worker = crypto.CryptoWorker(AUTOMATION_DB)
     worker.start()
-    if os.getenv("GUARDRAIL_RESEARCH", "on").strip().lower() not in {"off", "0", "false"}:
+    if switched_on("GUARDRAIL_RESEARCH"):
         researcher.start()
+    if switched_on("GUARDRAIL_CRYPTO"):
+        crypto_worker.start()
     yield
+    crypto_worker.stop()
     researcher.stop()
     worker.stop()
     PAPER_STRATEGIES.clear()
@@ -292,6 +300,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Guardrail", version="0.1.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+app.include_router(crypto.create_router(lambda: AUTOMATION_DB))
 
 
 @app.get("/", include_in_schema=False)
@@ -565,7 +574,17 @@ def watchlist_evidence(symbol: str) -> dict:
 @app.get("/api/autopilot")
 def autopilot_state() -> dict:
     return {"autopilot": autopilot.state(AUTOMATION_DB), "decisions": autopilot.decisions(AUTOMATION_DB, limit=40),
-            "defaults": AutopilotSettings().model_dump(mode="json")}
+            "defaults": AutopilotSettings().model_dump(mode="json"), "profiles": autopilot.profiles()}
+
+
+@app.get("/api/performance")
+def paper_performance() -> dict:
+    return autopilot.performance.summary(AUTOMATION_DB)
+
+
+@app.get("/api/today")
+def todays_earnings() -> dict:
+    return daily.today(AUTOMATION_DB, AlpacaPaperBroker, ecb_rate, crypto.today, cache_seconds=daily.CACHE_SECONDS)
 
 
 @app.post("/api/autopilot/preview")

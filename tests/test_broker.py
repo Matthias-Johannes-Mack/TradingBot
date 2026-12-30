@@ -6,7 +6,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 import app.main as main
-from app.broker import AlpacaPaperBroker, BrokerError
+from app.broker import AlpacaPaperBroker, BrokerError, decimal_text
 from app.strategy import StrategyInput, build_preview
 from app.tax import TaxSettings, analysis, amount
 
@@ -74,6 +74,10 @@ class FakeBroker:
 
 
 class BrokerTests(unittest.TestCase):
+    def test_tiny_negative_amount_is_not_shown_as_minus_zero(self):
+        self.assertEqual(decimal_text("-0.004"), "0.00")
+        self.assertEqual(decimal_text("-0.006"), "-0.01")
+
     def setUp(self):
         main.PENDING_BROKER_ORDERS.clear()
         self.fake = FakeBroker()
